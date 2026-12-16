@@ -377,9 +377,11 @@ impl SettingsView {
 
     fn probe_device(&mut self, cx: &mut Context<Self>) {
         self.device.probing = true;
+        let paths = self.paths.clone();
         run_blocking(
             cx,
-            || {
+            move || {
+                let _port = crate::usb::port_lock(&paths);
                 let port = device::list_ports().into_iter().next().map(|p| p.path);
                 let Some(port) = port else { return (None, None) };
                 let info = device::probe_info(&port, Duration::from_millis(1500)).ok().flatten();
@@ -403,9 +405,13 @@ impl SettingsView {
         let Some(port) = self.device.port.clone() else { return };
         self.device.busy = true;
         self.device.unpair = None;
+        let paths = self.paths.clone();
         run_blocking(
             cx,
-            move || device::query_json(&port, "unpair", "unpair", Duration::from_millis(1500)),
+            move || {
+                let _port = crate::usb::port_lock(&paths);
+                device::query_json(&port, "unpair", "unpair", Duration::from_millis(1500))
+            },
             |v, r, _| {
                 v.device.busy = false;
                 v.device.unpair = Some(match r {

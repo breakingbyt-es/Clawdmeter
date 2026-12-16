@@ -27,6 +27,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::usb::{UsbError, UsbLink};
+
 /// Loop tick: events reach the device within about this long.
 const TICK: Duration = Duration::from_millis(500);
 /// Config re-read interval (s).
@@ -216,8 +218,128 @@ struct UpdateRun {
 }
 
 /// Check a request against the link and start sending it.
-fn start_update(link: Option<&DeviceLink>, req: &FirmwareRequest) -> Result<UpdateRun, String> {
-    let link = link.ok_or("The board isn't connected over Bluetooth.")?;
+/// The board, over whichever link the settings ask for.
+enum Link {
+    Ble(DeviceLink),
+    Usb {
+        link: UsbLink,
+        events: mpsc::UnboundedSender<DeviceEvent>,
+        /// Whether the last ping said the board had data: a change back to
+        /// none means it restarted and wants a payload.
+        had_data: bool,
+    },
+}
+
+impl Link {
+    fn is_usb(&self) -> bool {
+        matches!(self, Link::Usb { .. })
+    }
+
+    fn key(&self) -> &str {
+        match self {
+            Link::Ble(l) => l.key(),
+            Link::Usb { link, .. } => link.port(),
+        }
+    }
+
+    fn name(&self) -> Option<&str> {
+        match self {
+            Link::Ble(l) => l.name(),
+            Link::Usb { .. } => Some("USB"),
+        }
+    }
+
+    fn info(&self) -> Option<DeviceInfo> {
+        match self {
+            Link::Ble(l) => l.info().cloned(),
+            // No update slot: updates over this link are USB flashes.
+            Link::Usb { link, .. } => {
+                let i = link.info();
+                Some(DeviceInfo {
+                    env: i.env.clone(),
+                    ver: i.ver.clone(),
+                    rev: i.rev.clone(),
+                    ota_slot: 0,
+                    ota_proto: 0,
+                })
+            }
+        }
+    }
+
+    /// Over USB this is also the keepalive the board's screen needs.
+    async fn is_connected(&mut self, paths: &Paths) -> bool {
+        match self {
+            Link::Ble(l) => l.is_connected().await,
+            Link::Usb { link, events, had_data } => {
+                let (l, p) = (link.clone(), paths.clone());
+                match tokio::task::spawn_blocking(move || l.ping(&p)).await {
+                    Ok(Ok(data)) => {
+                        if *had_data && !data {
+                            let _ = events.send(DeviceEvent::Refresh);
+                        }
+                        *had_data = data;
+                        true
+                    }
+                    // The window is probing or flashing.
+                    Ok(Err(UsbError::Busy)) => true,
+                    Ok(Err(e)) => {
+                        log::warn!("USB: {e}");
+                        false
+                    }
+                    Err(e) => {
+                        log::error!("USB ping task failed: {e}");
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    async fn write(&self, paths: &Paths, bytes: &[u8]) -> Result<(), String> {
+        match self {
+            Link::Ble(l) => l.write(bytes).await.map_err(|e| e.to_string()),
+            Link::Usb { link, events, .. } => {
+                let (l, p, b) = (link.clone(), paths.clone(), bytes.to_vec());
+                tokio::task::spawn_blocking(move || l.write(&p, &b))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                let _ = events.send(DeviceEvent::Ack);
+                Ok(())
+            }
+        }
+    }
+
+    async fn close(&self) {
+        if let Link::Ble(l) = self {
+            l.close().await;
+        }
+    }
+}
+
+/// Find the board on USB.
+async fn open_usb(paths: Paths) -> ConnectResult {
+    let found = tokio::task::spawn_blocking(move || UsbLink::open(&paths)).await;
+    match found {
+        Ok(Ok(link)) => {
+            let (events, rx) = mpsc::unbounded_channel();
+            Ok((Link::Usb { link, events, had_data: false }, rx))
+        }
+        e => {
+            match e {
+                Ok(Err(e)) => log::debug!("USB: {e}"),
+                Err(e) => log::error!("USB connect task failed: {e}"),
+                Ok(Ok(_)) => {}
+            }
+            Err(LinkError::NotFound)
+        }
+    }
+}
+
+fn start_update(link: Option<&Link>, req: &FirmwareRequest) -> Result<UpdateRun, String> {
+    let Some(Link::Ble(link)) = link else {
+        return Err("The board isn't connected over Bluetooth.".into());
+    };
     let updater = link.updater().ok_or(match link.info() {
         Some(i) if i.ota_slot > 0 => {
             "The board's firmware uses a newer update protocol. Update Clawdmeter on this \
@@ -379,7 +501,7 @@ fn next_device_account(paths: &Paths, engine: &mut Engine, claude: &mut Option<P
 type PollResults = Vec<(PathBuf, probe::Polled)>;
 /// A Codex poll's results, and the reset-credit cache it carried.
 type CodexResults = (PollResults, CodexCache);
-type ConnectResult = Result<(DeviceLink, DeviceEvents), LinkError>;
+type ConnectResult = Result<(Link, DeviceEvents), LinkError>;
 
 /// Read each account of a poll plan: the probe, `/usage`, or a reading known
 /// without a call. The probe runs from `cwd` (the state dir).
@@ -449,7 +571,7 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
     engine.set_claude_found(claude.is_some());
     note_missing_folders(&paths, &mut engine);
 
-    let mut link: Option<DeviceLink> = None;
+    let mut link: Option<Link> = None;
     let mut device_events: Option<DeviceEvents> = None;
     let mut connecting: Option<JoinHandle<ConnectResult>> = None;
     let mut polling: Option<JoinHandle<PollResults>> = None;
@@ -656,9 +778,11 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
         // ---- link ----
         if connecting.as_ref().is_some_and(JoinHandle::is_finished) {
             match connecting.take().expect("checked").await {
+                // `usb_data` changed while this was connecting.
+                Ok(Ok((l, _))) if l.is_usb() != engine.settings().usb_data => l.close().await,
                 Ok(Ok((l, rx))) => {
                     log::info!("connected to {} ({})", l.name().unwrap_or("device"), l.key());
-                    device = l.info().cloned();
+                    device = l.info();
                     if let Some(i) = &device {
                         log::info!(
                             "board: {} {}{}",
@@ -687,7 +811,12 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
                         LinkError::NoAdapter(s) => LinkState::NoAdapter(s.clone()),
                         _ => LinkState::Searching,
                     };
-                    let wait = reconnect.failed(now, e.reached_device());
+                    let mut wait = reconnect.failed(now, e.reached_device());
+                    // Nothing announces a USB board, so look again soon.
+                    if engine.settings().usb_data {
+                        wait = 3;
+                        reconnect.retry_in(now, wait);
+                    }
                     let since = matches!(e, LinkError::NotFound).then(|| *not_found_since.get_or_insert(now));
                     if since.is_none() {
                         log::info!("{e}; retrying in {wait}s");
@@ -708,7 +837,7 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
         // The OS saw the device come back (BlueZ reconnected the bonded
         // device, or a scan saw it advertise): don't sit out the wait.
         while let Ok(w) = wakeups.try_recv() {
-            if link.is_some() || !should_wake(&w, cache.load().as_deref()) {
+            if link.is_some() || engine.settings().usb_data || !should_wake(&w, cache.load().as_deref()) {
                 continue;
             }
             if reconnect.wake(now, connecting.is_some(), w.sighting) {
@@ -719,17 +848,33 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
                 log::info!("device {} {how}; reconnecting now", w.key);
             }
         }
+        // `usb_data` was switched: drop the other kind of link.
+        if link.as_ref().is_some_and(|l| l.is_usb() != engine.settings().usb_data) {
+            if let Some(l) = link.take() {
+                l.close().await;
+            }
+            device_events = None;
+            device = None;
+            link_state = LinkState::Searching;
+            reconnect.retry_in(now, 0);
+        }
         if link.is_none() && connecting.is_none() && reconnect.due(now) {
             if link_state == LinkState::Starting {
                 link_state = LinkState::Connecting;
             }
             let (bt, cache, opts) = (bt.clone(), cache.clone(), link_opts.clone());
-            connecting = Some(tokio::spawn(async move { DeviceLink::open(&bt, &cache, &opts).await }));
+            connecting = Some(if engine.settings().usb_data {
+                tokio::spawn(open_usb(paths.clone()))
+            } else {
+                tokio::spawn(
+                    async move { DeviceLink::open(&bt, &cache, &opts).await.map(|(l, rx)| (Link::Ble(l), rx)) },
+                )
+            });
         }
-        if let Some(l) = &link {
+        if let Some(l) = &mut link {
             if now - last_link_check >= LINK_CHECK_EVERY {
                 last_link_check = now;
-                if !l.is_connected().await {
+                if !l.is_connected(&paths).await {
                     log::info!("device disconnected, reconnecting...");
                     drop_link(&mut link).await;
                     device_events = None;
@@ -799,7 +944,7 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
 
         // ---- write ----
         // Nothing else goes to the board while an update streams.
-        if let Some(l) = link.as_ref().filter(|_| update.is_none()) {
+        if let Some(l) = link.as_mut().filter(|_| update.is_none()) {
             if let Some(w) = engine
                 .next_write(now, HostClock { utc_offset_secs: clawdmeter_core::platform::utc_offset_secs(), ..host })
             {
@@ -812,14 +957,14 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
                     WriteKind::NoData => "No data",
                 };
                 log::info!("{label}: {}", String::from_utf8_lossy(&bytes));
-                match l.write(&bytes).await {
+                match l.write(&paths, &bytes).await {
                     Ok(()) => {
                         engine.mark_written(now, &w);
                         last_write_at = Some(now);
                     }
                     Err(e) => {
                         log::warn!("write failed: {e}");
-                        if !l.is_connected().await {
+                        if !l.is_connected(&paths).await {
                             drop_link(&mut link).await;
                             device_events = None;
                             device = None;
@@ -846,9 +991,11 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
 /// Drop a link that stopped working. BlueZ still reports a zombie
 /// connected, so it is disconnected first (bounded at 5 s), or the next
 /// attempt would find it connected and reuse it.
-async fn drop_link(link: &mut Option<DeviceLink>) {
-    if let Some(l) = link.take().filter(DeviceLink::is_zombie) {
-        l.close().await;
+async fn drop_link(link: &mut Option<Link>) {
+    if let Some(Link::Ble(l)) = link.take() {
+        if l.is_zombie() {
+            l.close().await;
+        }
     }
 }
 

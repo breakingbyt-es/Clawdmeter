@@ -1014,6 +1014,7 @@ dependencies = [
  "rodio",
  "serde",
  "serde_json",
+ "serialport",
  "tokio",
  "tray-icon",
  "wayland-client",

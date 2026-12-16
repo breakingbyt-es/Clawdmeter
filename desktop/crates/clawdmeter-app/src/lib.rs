@@ -22,6 +22,7 @@ pub mod logger;
 pub mod onboarding;
 pub mod tray;
 pub mod ui;
+pub mod usb;
 
 /// Built as a release: `CLAWDMETER_VERSION` was set, so [`version`] is a
 /// release's and can be compared with newer ones.

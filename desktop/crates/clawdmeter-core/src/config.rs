@@ -699,6 +699,9 @@ pub struct Settings {
     pub poll_interval_explicit: bool,
     /// Heartbeat replay interval (s, >= 10).
     pub heartbeat_interval: u64,
+    /// `usb_data = on`: send to the board over USB serial instead of
+    /// Bluetooth. No switch in the app yet.
+    pub usb_data: bool,
     /// The device chimes when the session window resets (`c`;
     /// `reset_chime`, formerly `chime`).
     pub reset_chime: bool,
@@ -924,6 +927,7 @@ impl Settings {
             poll_interval,
             poll_interval_explicit: file_poll.is_some() || env_default.is_some(),
             heartbeat_interval,
+            usb_data: on_off(cfg.get("usb_data"), false),
             // Only an explicit "on" enables (bash read_onoff_setting). The
             // old `chime` / `beep` keys still count when the new ones are absent.
             reset_chime: on_off(cfg.get("reset_chime").or_else(|| cfg.get("chime")), false),

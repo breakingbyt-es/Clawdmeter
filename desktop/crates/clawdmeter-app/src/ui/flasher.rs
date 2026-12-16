@@ -161,16 +161,21 @@ pub trait FlashHardware: Send + Sync + 'static {
 }
 
 /// The board on USB, through `clawdmeter_flash::device`.
-pub struct Usb;
+pub struct Usb {
+    /// For the port lock the daemon's USB data shares.
+    paths: Paths,
+}
 
 impl FlashHardware for Usb {
     fn ports(&self) -> Vec<String> {
         device::list_ports().into_iter().map(|p| p.path).collect()
     }
     fn probe_info(&self, port: &str) -> Option<FirmwareInfo> {
+        let _port = crate::usb::port_lock(&self.paths);
         device::probe_info(port, Duration::from_millis(1500)).ok().flatten()
     }
     fn probe_chip(&self, port: &str) -> Result<ChipInfo, DeviceError> {
+        let _port = crate::usb::port_lock(&self.paths);
         device::probe_chip(port)
     }
     fn flash(
@@ -180,6 +185,7 @@ impl FlashHardware for Usb {
         board: &BoardImage,
         progress: &mut dyn FnMut(FlashProgress),
     ) -> Result<(), DeviceError> {
+        let _port = crate::usb::port_lock(&self.paths);
         device::flash_merged(port, image, board, progress)
     }
 }
@@ -283,7 +289,8 @@ impl FlasherView {
     /// flasher is on screen ([`FlasherView::set_active`]). `manifest`: a local
     /// release `manifest.json` to use instead of GitHub.
     pub fn new(paths: Paths, manifest: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
-        Self::with_hardware(paths, manifest, Arc::new(Usb), cx)
+        let hw = Arc::new(Usb { paths: paths.clone() });
+        Self::with_hardware(paths, manifest, hw, cx)
     }
 
     /// [`FlasherView::new`] with the USB side swapped out.
