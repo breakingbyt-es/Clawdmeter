@@ -6,6 +6,7 @@
 #include <driver/gpio.h>
 
 #include "data.h"
+#include "serial_line.h"
 #include "ui.h"
 #include "ble.h"
 #include "performer.h"
@@ -136,10 +137,23 @@ static void clear_pairing(const char* why) {
     ui_set_pair_hint(PAIR_HINT_CLEARED);
 }
 
-// ---- Serial command buffer ----
-#define CMD_BUF_SIZE 80   // fits `theme` + the 66-digit palette
-static char cmd_buf[CMD_BUF_SIZE];
-static int cmd_pos = 0;
+// ---- Serial lines: commands and usage payloads ----
+static SerialLine serial_line;
+// The last `ping` or payload over USB (0 = none yet).
+static uint32_t usb_seen_ms = 0;
+// Whether a payload has been applied since boot, from either link.
+static bool payload_seen = false;
+
+static void apply_payload(void);
+
+static void note_usb_host(void) {
+    usb_seen_ms = millis();
+    if (!usb_seen_ms) usb_seen_ms = 1;
+}
+
+static bool usb_linked(void) {
+    return usb_seen_ms && millis() - usb_seen_ms < SERIAL_LINK_TIMEOUT_MS;
+}
 
 static void send_screenshot() {
 #ifndef BOARD_HAS_PSRAM
@@ -191,10 +205,21 @@ static void send_info() {
 
 static void check_serial_cmd() {
     while (Serial.available()) {
-        char c = Serial.read();
-        if (c == '\n' || c == '\r') {
-            cmd_buf[cmd_pos] = '\0';
-            if (strcmp(cmd_buf, "screenshot") == 0) send_screenshot();
+        const char* cmd_buf = serial_line_push(&serial_line, (char)Serial.read());
+        if (cmd_buf) {
+            if (cmd_buf[0] == '{') {
+                // A usage payload from the app (`usb_data`), answered here.
+                note_usb_host();
+                const bool ok = parse_json(cmd_buf, &usage);
+                if (ok) apply_payload();
+                Serial.printf("{\"ack\":%s}\n", ok ? "true" : "false");
+            }
+            else if (strcmp(cmd_buf, "ping") == 0) {
+                // Keeps the USB link up while the app has nothing to send.
+                note_usb_host();
+                Serial.printf("{\"pong\":true,\"data\":%s}\n", payload_seen ? "true" : "false");
+            }
+            else if (strcmp(cmd_buf, "screenshot") == 0) send_screenshot();
             else if (strcmp(cmd_buf, "chime") == 0 || strcmp(cmd_buf, "buzz") == 0) sound_hal_chime();
             else if (strncmp(cmd_buf, "chime ", 6) == 0) {
                 // Dev tool for tuning a board's speaker: `chime <gain> [volume]`,
@@ -297,9 +322,6 @@ static void check_serial_cmd() {
                 const bool ok = director_debug(cmd_buf + 6);
                 Serial.printf("{\"clawd\":\"%s\",\"ok\":%s}\n", cmd_buf + 6, ok ? "true" : "false");
             }
-            cmd_pos = 0;
-        } else if (cmd_pos < CMD_BUF_SIZE - 1) {
-            cmd_buf[cmd_pos++] = c;
         }
     }
 }
@@ -318,6 +340,7 @@ void setup() {
     // attachInterrupt() accepts the service already being installed.
     gpio_install_isr_service(ARDUINO_ISR_FLAG);
 
+    Serial.setRxBufferSize(2 * SERIAL_LINE_SIZE);  // a whole payload between loops
     Serial.begin(115200);
     delay(300);
     Serial.println("{\"ready\":true}");
@@ -373,6 +396,69 @@ void setup() {
 
 static ble_state_t last_ble_state = BLE_STATE_INIT;
 static int shown_group = 0;   // mood group last logged
+
+// What a parsed payload does, whichever link brought it.
+static void apply_payload(void) {
+    payload_seen = true;
+    // Fast + slow clock bookkeeping: rate sample (replays skipped),
+    // hook activity lift, event dedupe. See signals.h.
+    const SignalsUpdate sig = signals_ingest(&usage);
+    // The account on the device; another one (a button, the app's
+    // choice, its most recent account changing) is named for a moment.
+    ui_set_account(usage.account, usage.account_auto, sig.account_switched);
+    const bool session_reset = sig.session_reset;
+    const int g_before = sig.group_before;
+    const int g_after  = sig.group_after;
+    shown_group = g_after;
+    if (sig.event_fired)
+        Serial.printf("[%lu] hook event '%c' (#%lu)\n", (unsigned long)millis(),
+                      sig.event ? sig.event : '?', (unsigned long)sig.event_seq);
+    // Display sleep first: the quiet hours this payload brings also
+    // decide whether its own chimes sound.
+    if (usage.display_sleep >= 0) display_sleep_set((DisplaySleepMode)usage.display_sleep);
+    if (usage.quiet_hours.begins_in_min) idle_set_quiet_hours(usage.quiet_hours);
+    // 5-hour session limit refilled → ding so the user knows they can
+    // use Claude again (no-op on boards without sound). Gated on the
+    // app's opt-in `c` (reset_chime); the `chime` serial cmd ignores it.
+    if (session_reset && usage.chime && !idle_in_quiet_hours()) {
+        Serial.println("session reset detected — chime");
+        sound_hal_chime();
+    }
+    // Claude Code hook fired on the host: the same ding. Not gated on
+    // `c`: the app only sets `b` when its alert chime is on.
+    if (usage.beep && !idle_in_quiet_hours()) {
+        Serial.println("attention — chime");
+        sound_hal_chime();
+    }
+    if (usage.pace_marker >= 0) pace_marker_set(usage.pace_marker != 0);
+    if (usage.reset_time >= 0)  reset_time_set((ResetTimeMode)usage.reset_time);
+    if (usage.screensaver >= 0) screensaver_set(usage.screensaver);
+    if (usage.tap_face >= 0)    tap_face_set(usage.tap_face != 0);
+    if (usage.btn_primary >= 0)   button_action_set(BTN_SLOT_PRIMARY, usage.btn_primary);
+    if (usage.btn_secondary >= 0) button_action_set(BTN_SLOT_SECONDARY, usage.btn_secondary);
+    if (usage.btn_pwr >= 0)       button_action_set(BTN_SLOT_PWR, usage.btn_pwr);
+    if (usage.has_theme) theme_set(usage.theme);
+    if (usage.has_fable_color) fable_color_set(usage.fable_color);
+    ui_update(&usage);
+    // A prompt (or you're back after a gap): you're at the computer,
+    // so a dimmed or dark panel wakes before Clawd notices you. A
+    // Stop or tool activity doesn't: Claude working alone isn't you.
+    // Display sleep keeps the panel dark through it (display_sleep.h).
+    if (sig.event_fired && (sig.event == 'p' || sig.event == 'b'))
+        idle_note_activity();
+    if (usage.liveliness > 0) liveliness_set(usage.liveliness);
+    if (usage.attn_anim_s >= 0) attn_anim_set(usage.attn_anim_s);
+    director_on_payload(&usage, &sig);
+    if (usage.alert_msg[0]) {
+        Serial.println("attention — mascot");
+        idle_note_activity();
+        director_alert(usage.alert_msg);
+    }
+    if (usage.alert_clear) director_alert_clear();
+    if (g_after != g_before)
+        Serial.printf("usage rate: group %d -> %d (s=%.2f%%)\n",
+            g_before, g_after, usage.session_pct);
+}
 
 // Hold-to-pair gesture: hold the PWR button ~3s, then RELEASE → clear all BLE
 // bonds and re-advertise. Clearing on *release* (not while held) is deliberate:
@@ -628,7 +714,9 @@ void loop() {
         touch_pair_tick();
     }
 
-    ble_state_t bs = ble_get_state();
+    // A computer on either link counts: the screen and display sleep treat
+    // USB data like a Bluetooth connection.
+    ble_state_t bs = usb_linked() ? BLE_STATE_CONNECTED : ble_get_state();
     if (bs != last_ble_state) {
         last_ble_state = bs;
         idle_set_computer_linked(bs == BLE_STATE_CONNECTED);
@@ -653,65 +741,9 @@ void loop() {
 
     if (ble_has_data()) {
         if (parse_json(ble_get_data(), &usage)) {
-            // Fast + slow clock bookkeeping: rate sample (replays skipped),
-            // hook activity lift, event dedupe. See signals.h.
-            const SignalsUpdate sig = signals_ingest(&usage);
-            // The account on the device; another one (a button, the app's
-            // choice, its most recent account changing) is named for a moment.
-            ui_set_account(usage.account, usage.account_auto, sig.account_switched);
-            const bool session_reset = sig.session_reset;
-            const int g_before = sig.group_before;
-            const int g_after  = sig.group_after;
-            shown_group = g_after;
-            if (sig.event_fired)
-                Serial.printf("[%lu] hook event '%c' (#%lu)\n", (unsigned long)millis(),
-                              sig.event ? sig.event : '?', (unsigned long)sig.event_seq);
-            // Display sleep first: the quiet hours this payload brings also
-            // decide whether its own chimes sound.
-            if (usage.display_sleep >= 0) display_sleep_set((DisplaySleepMode)usage.display_sleep);
-            if (usage.quiet_hours.begins_in_min) idle_set_quiet_hours(usage.quiet_hours);
-            // 5-hour session limit refilled → ding so the user knows they can
-            // use Claude again (no-op on boards without sound). Gated on the
-            // app's opt-in `c` (reset_chime); the `chime` serial cmd ignores it.
-            if (session_reset && usage.chime && !idle_in_quiet_hours()) {
-                Serial.println("session reset detected — chime");
-                sound_hal_chime();
-            }
-            // Claude Code hook fired on the host: the same ding. Not gated on
-            // `c`: the app only sets `b` when its alert chime is on.
-            if (usage.beep && !idle_in_quiet_hours()) {
-                Serial.println("attention — chime");
-                sound_hal_chime();
-            }
-            if (usage.pace_marker >= 0) pace_marker_set(usage.pace_marker != 0);
-            if (usage.reset_time >= 0)  reset_time_set((ResetTimeMode)usage.reset_time);
-            if (usage.screensaver >= 0) screensaver_set(usage.screensaver);
-            if (usage.tap_face >= 0)    tap_face_set(usage.tap_face != 0);
-            if (usage.btn_primary >= 0)   button_action_set(BTN_SLOT_PRIMARY, usage.btn_primary);
-            if (usage.btn_secondary >= 0) button_action_set(BTN_SLOT_SECONDARY, usage.btn_secondary);
-            if (usage.btn_pwr >= 0)       button_action_set(BTN_SLOT_PWR, usage.btn_pwr);
-            if (usage.has_theme) theme_set(usage.theme);
-            if (usage.has_fable_color) fable_color_set(usage.fable_color);
-            ui_update(&usage);
-            ota_on_payload();   // a freshly updated image can be kept (ota.h)
-            // A prompt (or you're back after a gap): you're at the computer,
-            // so a dimmed or dark panel wakes before Clawd notices you. A
-            // Stop or tool activity doesn't: Claude working alone isn't you.
-            // Display sleep keeps the panel dark through it (display_sleep.h).
-            if (sig.event_fired && (sig.event == 'p' || sig.event == 'b'))
-                idle_note_activity();
-            if (usage.liveliness > 0) liveliness_set(usage.liveliness);
-            if (usage.attn_anim_s >= 0) attn_anim_set(usage.attn_anim_s);
-            director_on_payload(&usage, &sig);
-            if (usage.alert_msg[0]) {
-                Serial.println("attention — mascot");
-                idle_note_activity();
-                director_alert(usage.alert_msg);
-            }
-            if (usage.alert_clear) director_alert_clear();
-            if (g_after != g_before)
-                Serial.printf("usage rate: group %d -> %d (s=%.2f%%)\n",
-                    g_before, g_after, usage.session_pct);
+            apply_payload();
+            // Over Bluetooth only: a freshly updated image can be kept (ota.h).
+            ota_on_payload();
             ble_send_ack();
         } else {
             ble_send_nack();

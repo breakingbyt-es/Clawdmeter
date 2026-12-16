@@ -183,3 +183,25 @@ with none, or when another update is allowed on it (ESP-IDF won't write the
 other slot from an unconfirmed image); a reset before then (a crash, an image that crashes on its first
 payload, the power button) makes the bootloader boot the previous firmware.
 A USB flash leaves no pending state.
+
+## USB serial data
+
+With `usb_data = on` in the app's config, the same payloads go over the
+board's USB serial port (115200 baud) instead of Bluetooth. Every line ends
+with `\n`, and the board's log lines are interleaved with its replies.
+
+| App sends | Board replies | |
+| --- | --- | --- |
+| a payload object, ≤ 500 B | `{"ack":true}` or `{"ack":false}` | parsed, or not |
+| `ping` | `{"pong":true,"data":<bool>}` | every 5 s; `data` is false until a payload has arrived since boot |
+
+The board counts the computer as connected while a `ping` or payload came in
+the last 20 s. A line of 512 B or more is dropped whole. The app opens the
+port for each exchange and closes it again, so flashing still works; its
+window and daemon take turns through `<state>/usb.lock`. A line sent just after
+the port opens is now and then lost, so the app pings until the board answers
+before it sends a payload, and sends an unacknowledged payload again.
+
+Over USB there is no alert dismissal, Next account or refresh request from the
+board, and no firmware update frames. Buttons still act over Bluetooth HID, so
+they need the board paired.
