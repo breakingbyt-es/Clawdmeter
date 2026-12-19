@@ -36,6 +36,10 @@
 // visible window starts at column 35.
 #define LCD_COL_OFFSET       35
 #define LCD_ROW_OFFSET       0
+// Upside down (Arduino_GFX rotation 2) so the USB-C port is at the bottom of a
+// desk stand. The window is centred in the RAM (35 columns each side, all 320
+// rows), so the same offsets serve both orientations.
+#define LCD_ROTATION         2
 
 // ---- Battery (ADC divider, no PMU) ----
 #define BAT_ADC_PIN          4

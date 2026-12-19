@@ -15,7 +15,7 @@ void display_hal_init(void) {
         LCD_DC, LCD_CS, LCD_WR, LCD_RD,
         LCD_D0, LCD_D1, LCD_D2, LCD_D3, LCD_D4, LCD_D5, LCD_D6, LCD_D7);
     gfx = new Arduino_ST7789(
-        bus, LCD_RST, 0 /* rotation */, true /* ips */,
+        bus, LCD_RST, LCD_ROTATION, true /* ips */,
         LCD_WIDTH, LCD_HEIGHT,
         LCD_COL_OFFSET, LCD_ROW_OFFSET, LCD_COL_OFFSET, LCD_ROW_OFFSET);
 }
